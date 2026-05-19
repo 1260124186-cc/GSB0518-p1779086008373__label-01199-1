@@ -2,6 +2,7 @@
 #include "httplib.h"
 #include <iostream>
 #include <sstream>
+#include <vector>
 
 // 简易JSON转义
 static std::string jsonEscape(const std::string& s) {
@@ -45,6 +46,69 @@ static std::string extractTextField(const std::string& body) {
         pos++;
     }
     return result;
+}
+
+static std::string extractTextFieldFromArray(const std::string& item) {
+    auto pos = item.find("\"text\"");
+    if (pos == std::string::npos) return "";
+    pos = item.find(':', pos);
+    if (pos == std::string::npos) return "";
+    pos = item.find('"', pos + 1);
+    if (pos == std::string::npos) return "";
+    pos++;
+    std::string result;
+    while (pos < item.size() && item[pos] != '"') {
+        if (item[pos] == '\\' && pos + 1 < item.size()) {
+            pos++;
+            switch (item[pos]) {
+                case 'n': result += '\n'; break;
+                case 't': result += '\t'; break;
+                case '"': result += '"'; break;
+                case '\\': result += '\\'; break;
+                default: result += item[pos];
+            }
+        } else {
+            result += item[pos];
+        }
+        pos++;
+    }
+    return result;
+}
+
+static std::vector<std::string> extractItemsArray(const std::string& body) {
+    std::vector<std::string> items;
+    auto arrStart = body.find("\"items\"");
+    if (arrStart == std::string::npos) return items;
+    auto colonPos = body.find(':', arrStart);
+    if (colonPos == std::string::npos) return items;
+    auto openBracket = body.find('[', colonPos);
+    if (openBracket == std::string::npos) return items;
+
+    size_t i = openBracket + 1;
+    while (i < body.size()) {
+        while (i < body.size() && (body[i] == ' ' || body[i] == '\t' || body[i] == '\n' || body[i] == '\r' || body[i] == ','))
+            i++;
+        if (i >= body.size() || body[i] == ']') break;
+        if (body[i] != '{') break;
+        size_t depth = 0;
+        size_t start = i;
+        while (i < body.size()) {
+            if (body[i] == '{') depth++;
+            else if (body[i] == '}') {
+                depth--;
+                if (depth == 0) { i++; break; }
+            } else if (body[i] == '"' && i + 1 < body.size()) {
+                i++;
+                while (i < body.size() && body[i] != '"') {
+                    if (body[i] == '\\' && i + 1 < body.size()) i++;
+                    i++;
+                }
+            }
+            i++;
+        }
+        items.push_back(body.substr(start, i - start));
+    }
+    return items;
 }
 
 void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
@@ -104,6 +168,18 @@ void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
     },
     {
       "method": "POST",
+      "path": "/api/classify/batch",
+      "description": "批量分类接口，逐条校验，单条失败不影响其他条（非法项在对应index返回error字段）",
+      "request": { "Content-Type": "application/json", "body": { "items": [{"text": "文本1"}, {"text": "文本2"}] } },
+      "response": {
+        "results": [
+          { "index": 0, "predicted": "体育", "probabilities": { "体育": 0.999 }, "tokens": ["分词1"] },
+          { "index": 1, "error": "text字段缺失或为空" }
+        ]
+      }
+    },
+    {
+      "method": "POST",
       "path": "/api/tokenize",
       "description": "对输入文本进行分词，返回分词结果",
       "request": { "Content-Type": "application/json", "body": { "text": "要分词的文本内容" } },
@@ -112,6 +188,7 @@ void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
   ],
   "examples": {
     "classify": "curl -X POST http://localhost:8081/api/classify -H 'Content-Type: application/json' -d '{\"text\": \"NBA季后赛湖人队击败勇士队\"}'",
+    "classify_batch": "curl -X POST http://localhost:8081/api/classify/batch -H 'Content-Type: application/json' -d '{\"items\": [{\"text\": \"NBA季后赛湖人队击败勇士队\"}, {\"text\": \"股市大盘今日高开高走\"}]}'",
     "tokenize": "curl -X POST http://localhost:8081/api/tokenize -H 'Content-Type: application/json' -d '{\"text\": \"人工智能技术在自动驾驶领域取得突破\"}'"
   }
 })JSON";
@@ -171,6 +248,54 @@ void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
         }
         oss << "],\"report\":\"" << jsonEscape(report) << "\"}";
         res.set_content(oss.str(), "application/json");
+    });
+
+    svr.Post("/api/classify/batch", [&](const httplib::Request& req, httplib::Response& res) {
+        auto items = extractItemsArray(req.body);
+        if (items.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"请提供items数组\"}", "application/json");
+            return;
+        }
+        if (!model.isTrained()) {
+            res.status = 500;
+            res.set_content("{\"error\":\"模型未训练\"}", "application/json");
+            return;
+        }
+
+        std::ostringstream oss;
+        oss << "{\"results\":[";
+        for (size_t idx = 0; idx < items.size(); idx++) {
+            if (idx > 0) oss << ",";
+            std::string text = extractTextFieldFromArray(items[idx]);
+            if (text.empty()) {
+                oss << "{\"index\":" << idx << ",\"error\":\"text字段缺失或为空\"}";
+                continue;
+            }
+            try {
+                auto tokens = tokenizer.tokenize(text);
+                auto result = model.predict(tokens);
+                oss << "{\"index\":" << idx
+                    << ",\"predicted\":\"" << jsonEscape(result.predicted) << "\""
+                    << ",\"probabilities\":{";
+                bool first = true;
+                for (auto& [cat, prob] : result.probabilities) {
+                    if (!first) oss << ",";
+                    oss << "\"" << jsonEscape(cat) << "\":" << prob;
+                    first = false;
+                }
+                oss << "},\"tokens\":[";
+                for (size_t t = 0; t < tokens.size(); t++) {
+                    if (t > 0) oss << ",";
+                    oss << "\"" << jsonEscape(tokens[t]) << "\"";
+                }
+                oss << "]}";
+            } catch (const std::exception& e) {
+                oss << "{\"index\":" << idx << ",\"error\":\"" << jsonEscape(e.what()) << "\"}";
+            }
+        }
+        oss << "]}";
+        res.set_content(oss.str(), "application/json; charset=utf-8");
     });
 
     // 分词测试
