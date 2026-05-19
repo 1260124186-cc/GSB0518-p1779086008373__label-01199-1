@@ -47,6 +47,54 @@ static std::string extractTextField(const std::string& body) {
     return result;
 }
 
+// 解析JSON字符串值
+static std::string parseJsonString(const std::string& body, size_t& pos) {
+    pos = body.find('"', pos);
+    if (pos == std::string::npos) return "";
+    pos++;
+    std::string result;
+    while (pos < body.size() && body[pos] != '"') {
+        if (body[pos] == '\\' && pos + 1 < body.size()) {
+            pos++;
+            switch (body[pos]) {
+                case 'n': result += '\n'; break;
+                case 't': result += '\t'; break;
+                case '"': result += '"'; break;
+                case '\\': result += '\\'; break;
+                default: result += body[pos];
+            }
+        } else {
+            result += body[pos];
+        }
+        pos++;
+    }
+    if (pos < body.size()) pos++;
+    return result;
+}
+
+// 从JSON中提取 "texts" 数组
+static std::vector<std::string> extractTextsArray(const std::string& body) {
+    std::vector<std::string> texts;
+    auto pos = body.find("\"texts\"");
+    if (pos == std::string::npos) return texts;
+    pos = body.find('[', pos);
+    if (pos == std::string::npos) return texts;
+    pos++;
+    while (pos < body.size() && body[pos] != ']') {
+        while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\n' || body[pos] == '\t' || body[pos] == ',')) {
+            pos++;
+        }
+        if (pos >= body.size() || body[pos] == ']') break;
+        if (body[pos] == '"') {
+            std::string text = parseJsonString(body, pos);
+            texts.push_back(text);
+        } else {
+            break;
+        }
+    }
+    return texts;
+}
+
 void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
     httplib::Server svr;
 
@@ -104,6 +152,13 @@ void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
     },
     {
       "method": "POST",
+      "path": "/api/classify/batch",
+      "description": "批量对输入文本进行分类，单条失败不影响其他条，非法项在对应index返回error字段",
+      "request": { "Content-Type": "application/json", "body": { "texts": ["文本1", "文本2", ""] } },
+      "response": { "results": [{ "index": 0, "predicted": "体育", "probabilities": {}, "tokens": [], "report": "" }, { "index": 1, "predicted": "科技", "probabilities": {}, "tokens": [], "report": "" }, { "index": 2, "error": "文本不能为空" }], "total": 3 }
+    },
+    {
+      "method": "POST",
       "path": "/api/tokenize",
       "description": "对输入文本进行分词，返回分词结果",
       "request": { "Content-Type": "application/json", "body": { "text": "要分词的文本内容" } },
@@ -112,6 +167,7 @@ void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
   ],
   "examples": {
     "classify": "curl -X POST http://localhost:8081/api/classify -H 'Content-Type: application/json' -d '{\"text\": \"NBA季后赛湖人队击败勇士队\"}'",
+    "classifyBatch": "curl -X POST http://localhost:8081/api/classify/batch -H 'Content-Type: application/json' -d '{\"texts\": [\"NBA季后赛湖人队击败勇士队\", \"人工智能技术突破\", \"\"]}'",
     "tokenize": "curl -X POST http://localhost:8081/api/tokenize -H 'Content-Type: application/json' -d '{\"text\": \"人工智能技术在自动驾驶领域取得突破\"}'"
   }
 })JSON";
@@ -170,6 +226,58 @@ void startServer(NaiveBayes& model, Tokenizer& tokenizer, int port) {
             oss << "\"" << jsonEscape(tokens[i]) << "\"";
         }
         oss << "],\"report\":\"" << jsonEscape(report) << "\"}";
+        res.set_content(oss.str(), "application/json");
+    });
+
+    // 批量文本分类
+    svr.Post("/api/classify/batch", [&](const httplib::Request& req, httplib::Response& res) {
+        auto texts = extractTextsArray(req.body);
+        if (texts.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"请提供texts数组字段\"}", "application/json");
+            return;
+        }
+        if (!model.isTrained()) {
+            res.status = 500;
+            res.set_content("{\"error\":\"模型未训练\"}", "application/json");
+            return;
+        }
+
+        std::ostringstream oss;
+        oss << "{\"results\":[";
+        for (size_t i = 0; i < texts.size(); i++) {
+            if (i > 0) oss << ",";
+            const std::string& text = texts[i];
+            if (text.empty()) {
+                oss << "{\"index\":" << i << ",\"error\":\"文本不能为空\"}";
+                continue;
+            }
+            try {
+                auto tokens = tokenizer.tokenize(text);
+                auto result = model.predict(tokens);
+                std::string report = model.getReport(text, tokens, result);
+
+                oss << "{\"index\":" << i << ",\"predicted\":\"" << jsonEscape(result.predicted) << "\",";
+                oss << "\"probabilities\":{";
+                bool first = true;
+                for (auto& [cat, prob] : result.probabilities) {
+                    if (!first) oss << ",";
+                    oss << "\"" << jsonEscape(cat) << "\":" << prob;
+                    first = false;
+                }
+                oss << "},\"tokens\":[";
+                for (size_t j = 0; j < tokens.size(); j++) {
+                    if (j > 0) oss << ",";
+                    oss << "\"" << jsonEscape(tokens[j]) << "\"";
+                }
+                oss << "],\"report\":\"" << jsonEscape(report) << "\"}";
+            } catch (const std::exception& e) {
+                oss << "{\"index\":" << i << ",\"error\":\"" << jsonEscape(e.what()) << "\"}";
+            } catch (...) {
+                oss << "{\"index\":" << i << ",\"error\":\"未知错误\"}";
+            }
+        }
+        oss << "],\"total\":" << texts.size() << "}";
         res.set_content(oss.str(), "application/json");
     });
 
