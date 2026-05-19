@@ -1,0 +1,31 @@
+# C++ 编译产物
+backend/build/
+backend/cmake-build-*/
+backend/CMakeFiles/
+backend/CMakeCache.txt
+backend/cmake_install.cmake
+backend/Makefile
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+backend/classifier
+
+# 模型文件
+backend/data/model.dat
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# 日志
+*.log
